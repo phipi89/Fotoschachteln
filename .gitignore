@@ -6,6 +6,9 @@ dist/
 wheels/
 *.egg-info
 .DS_Store
+/*.svg
+/svg/
+/dxf/
 
 # Virtual environments
 .venv

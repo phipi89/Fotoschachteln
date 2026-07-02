@@ -1,6 +1,12 @@
+#!/usr/bin/env -S uv run
+# /// script
+# requires-python = ">=3.11"
+# ///
+
 from __future__ import annotations
 
 import argparse
+import copy
 import math
 import re
 import sys
@@ -21,8 +27,13 @@ PATH_TAG = f"{{{SVG_NS}}}path"
 RECT_TAG = f"{{{SVG_NS}}}rect"
 
 TOKEN_RE = re.compile(
-    r"[MmLlCcZz]|[-+]?(?:(?:\d+\.\d*)|(?:\.\d+)|(?:\d+))(?:[eE][-+]?\d+)?"
+    r"[MmLlHhVvCcZz]|[-+]?(?:(?:\d+\.\d*)|(?:\.\d+)|(?:\d+))(?:[eE][-+]?\d+)?"
 )
+
+CM_TO_PT = 72.0 / 2.54
+TEMPLATE_PHOTO_SHORT_CM = 9.0
+TEMPLATE_PHOTO_LONG_CM = 13.0
+TEMPLATE_PHOTO_COUNT = 100.0
 
 
 @dataclass(frozen=True)
@@ -50,25 +61,51 @@ class Anchors:
     flap_height: float
 
 
+@dataclass(frozen=True)
+class PhotoSize:
+    short_cm: float
+    long_cm: float
+
+
+@dataclass(frozen=True)
+class WrapperAnchors:
+    top_y: float
+    front_flap_end_y: float
+    main_top_end_y: float
+    back_flap_end_y: float
+    main_bottom_end_y: float
+    bottom_y: float
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Resize an annotated cardboard box SVG by side/flap height percentage."
+        description="Resize an annotated cardboard box SVG by photo count and photo size."
     )
     parser.add_argument(
-        "scale",
-        help="Height scale percentage. Example: 90 writes 90.svg by default.",
+        "photo_count",
+        help="Photo count. Example: 90 writes 90.svg by default.",
+    )
+    parser.add_argument(
+        "--size",
+        default=f"{format_number(TEMPLATE_PHOTO_SHORT_CM)}x{format_number(TEMPLATE_PHOTO_LONG_CM)}",
+        help="Photo size in cm as short x long. Defaults to 9x13.",
     )
     parser.add_argument(
         "--template",
         type=Path,
-        default=Path("templates/template.svg"),
-        help="Annotated source SVG template. Defaults to templates/template.svg.",
+        default=Path("templates/9x13-100.svg"),
+        help="Annotated source SVG template. Defaults to templates/9x13-100.svg.",
     )
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
-        help="Output SVG path. Defaults to <scale>.svg.",
+        help="Output SVG path. Defaults to <photo-count>.svg.",
+    )
+    parser.add_argument(
+        "--wrapper-output",
+        type=Path,
+        help="Wrapper SVG path. Defaults to <output-stem>-wrapper.svg.",
     )
     parser.add_argument(
         "--tolerance",
@@ -79,16 +116,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def default_output(scale: str) -> Path:
-    safe = scale.strip().removesuffix("%").replace("/", "-")
+def default_output(photo_count: str, photo_size: PhotoSize) -> Path:
+    safe = photo_count.strip().replace("/", "-")
+    if photo_size != PhotoSize(TEMPLATE_PHOTO_SHORT_CM, TEMPLATE_PHOTO_LONG_CM):
+        size = f"{format_number(photo_size.short_cm)}x{format_number(photo_size.long_cm)}"
+        return Path(f"{size}-{safe}.svg")
     return Path(f"{safe}.svg")
 
 
-def as_float(scale: str) -> float:
+def default_wrapper_output(output: Path) -> Path:
+    return output.with_name(f"{output.stem}-wrapper{output.suffix or '.svg'}")
+
+
+def parse_photo_count(photo_count: str) -> float:
     try:
-        return float(scale.strip().removesuffix("%"))
+        count = float(photo_count.strip())
     except ValueError as exc:
-        raise SystemExit(f"Invalid scale percentage: {scale}") from exc
+        raise SystemExit(f"Invalid photo count: {photo_count}") from exc
+
+    if count <= 0:
+        raise SystemExit("Photo count must be positive")
+    return count
+
+
+def parse_photo_size(size: str) -> PhotoSize:
+    match = re.fullmatch(
+        r"\s*([0-9]+(?:\.[0-9]+)?)\s*[xX,]\s*([0-9]+(?:\.[0-9]+)?)\s*",
+        size,
+    )
+    if not match:
+        raise SystemExit(f"Invalid photo size {size!r}; use e.g. 10x15")
+
+    first = float(match.group(1))
+    second = float(match.group(2))
+    short_cm = min(first, second)
+    long_cm = max(first, second)
+    if short_cm <= 0 or long_cm <= 0:
+        raise SystemExit("Photo size must be positive")
+    return PhotoSize(short_cm=short_cm, long_cm=long_cm)
 
 
 def tokenize_path(d: str) -> list[str]:
@@ -136,6 +201,22 @@ def parse_path(d: str) -> list[Command]:
                     x += current[0]
                     y += current[1]
                 current = (x, y)
+                commands.append(Command("L", (current,)))
+        elif active in {"H", "h"}:
+            while index < len(tokens) and not is_command(tokens[index]):
+                x = float(tokens[index])
+                index += 1
+                if active == "h":
+                    x += current[0]
+                current = (x, current[1])
+                commands.append(Command("L", (current,)))
+        elif active in {"V", "v"}:
+            while index < len(tokens) and not is_command(tokens[index]):
+                y = float(tokens[index])
+                index += 1
+                if active == "v":
+                    y += current[1]
+                current = (current[0], y)
                 commands.append(Command("L", (current,)))
         elif active in {"C", "c"}:
             while index < len(tokens) and not is_command(tokens[index]):
@@ -318,6 +399,39 @@ def infer_anchors(root: ET.Element) -> Anchors:
     )
 
 
+def infer_wrapper_anchors(root: ET.Element) -> WrapperAnchors:
+    wrapper = single_labeled_path(root, "wrapper")
+    points = path_points(wrapper)
+    if not points:
+        raise SystemExit("Could not infer wrapper geometry")
+
+    y_values = cluster_values([y for _, y in points], tolerance=0.2)
+    if len(y_values) < 17:
+        raise SystemExit("Wrapper path does not have the expected seam structure")
+
+    # The wrapper uses triangular insets around the four internal seams. In the
+    # sorted Y coordinates, those seam centers are the middle value of each
+    # three-coordinate inset cluster.
+    return WrapperAnchors(
+        top_y=y_values[0],
+        front_flap_end_y=y_values[3],
+        main_top_end_y=y_values[6],
+        back_flap_end_y=y_values[9],
+        main_bottom_end_y=y_values[12],
+        bottom_y=y_values[-1],
+    )
+
+
+def cluster_values(values: list[float], tolerance: float) -> list[float]:
+    clusters: list[list[float]] = []
+    for value in sorted(values):
+        if clusters and abs(value - clusters[-1][-1]) <= tolerance:
+            clusters[-1].append(value)
+        else:
+            clusters.append([value])
+    return [sum(cluster) / len(cluster) for cluster in clusters]
+
+
 def parse_viewbox(root: ET.Element) -> tuple[float, float, float, float]:
     viewbox = root.get("viewBox")
     if not viewbox:
@@ -332,6 +446,13 @@ def remove_wrapper_paths(root: ET.Element) -> None:
     for parent in root.iter():
         for child in list(parent):
             if child.tag == PATH_TAG and path_label(child) == "wrapper":
+                parent.remove(child)
+
+
+def remove_non_wrapper_paths(root: ET.Element) -> None:
+    for parent in root.iter():
+        for child in list(parent):
+            if child.tag == PATH_TAG and path_label(child) != "wrapper":
                 parent.remove(child)
 
 
@@ -369,25 +490,59 @@ def set_stroke_widths(root: ET.Element, stroke_width: str = "0.05mm") -> None:
             element.set("stroke-width", stroke_width)
 
 
-def resize_svg(template: Path, output: Path, scale_percent: float, tolerance: float) -> None:
-    tree = ET.parse(template)
-    root = tree.getroot()
-    viewbox = parse_viewbox(root)
-    anchors = infer_anchors(root)
-    delta = anchors.flap_height * (scale_percent / 100.0 - 1.0)
+def transform_and_center_paths(
+    root: ET.Element,
+    viewbox: tuple[float, float, float, float],
+    include_path: Callable[[ET.Element], bool],
+    transform: Callable[[float, float], tuple[float, float]],
+) -> None:
+    resized_paths: dict[ET.Element, list[Command]] = {}
 
-    if anchors.flap_height + delta <= 0:
-        raise SystemExit("Scale would make the flap height zero or negative")
-
-    parsed_paths: dict[ET.Element, list[Command]] = {}
     for path in find_paths(root):
-        if path_label(path) == "wrapper":
-            continue
         d = path.get("d")
-        if d:
-            parsed_paths[path] = parse_path(d)
+        if d and include_path(path):
+            resized_paths[path] = transform_commands(parse_path(d), transform)
 
-    target_flap_height = anchors.flap_height + delta
+    if not resized_paths:
+        raise SystemExit("No paths selected for output")
+
+    resized_points = [point for commands in resized_paths.values() for point in command_points(commands)]
+    min_x, min_y, max_x, max_y = bbox(resized_points)
+    view_x, view_y, view_width, view_height = viewbox
+    translate_x = view_x + (view_width - (max_x - min_x)) / 2.0 - min_x
+    translate_y = view_y + (view_height - (max_y - min_y)) / 2.0 - min_y
+
+    def translate_point(x: float, y: float) -> tuple[float, float]:
+        return x + translate_x, y + translate_y
+
+    for path, commands in resized_paths.items():
+        translated = transform_commands(commands, translate_point)
+        path.set("d", serialize_path(translated))
+
+
+def resize_svg(
+    template: Path,
+    output: Path,
+    wrapper_output: Path,
+    photo_count: float,
+    photo_size: PhotoSize,
+    tolerance: float,
+) -> None:
+    template_tree = ET.parse(template)
+    template_root = template_tree.getroot()
+    viewbox = parse_viewbox(template_root)
+    anchors = infer_anchors(template_root)
+    wrapper_anchors = infer_wrapper_anchors(template_root)
+    height_delta = anchors.flap_height * (photo_count / TEMPLATE_PHOTO_COUNT - 1.0)
+    long_delta = (photo_size.long_cm - TEMPLATE_PHOTO_LONG_CM) * CM_TO_PT
+    short_delta = (photo_size.short_cm - TEMPLATE_PHOTO_SHORT_CM) * CM_TO_PT
+    half_long_delta = long_delta / 2.0
+    center_x = (anchors.left_fold_x + anchors.right_fold_x) / 2.0
+
+    if anchors.flap_height + height_delta <= 0:
+        raise SystemExit("Photo count would make the flap height zero or negative")
+
+    target_flap_height = anchors.flap_height + height_delta
     original_notch_depth = anchors.notch_bottom_y - anchors.top_outer_y
     max_notch_depth = max(0.0, target_flap_height - tolerance)
     notch_scale = min(1.0, max_notch_depth / original_notch_depth)
@@ -396,17 +551,33 @@ def resize_svg(template: Path, output: Path, scale_percent: float, tolerance: fl
         x = original_x
         y = original_y
 
+        is_notch_point = (
+            anchors.notch_left_x - tolerance <= original_x <= anchors.notch_right_x + tolerance
+            and anchors.top_outer_y <= original_y <= anchors.notch_bottom_y + tolerance
+        )
+
+        if not is_notch_point:
+            if original_x < center_x - tolerance:
+                x -= half_long_delta
+            elif original_x > center_x + tolerance:
+                x += half_long_delta
+
         if original_x < anchors.left_fold_x - tolerance:
-            x -= delta
+            x -= height_delta
         elif original_x > anchors.right_fold_x + tolerance:
-            x += delta
+            x += height_delta
+
+        if original_y < anchors.top_back_y - tolerance:
+            y -= short_delta
+        elif original_y > anchors.back_bottom_y + tolerance:
+            y += short_delta
 
         if original_y < anchors.top_fold_y - tolerance:
-            y -= delta
+            y -= height_delta
         if original_y >= anchors.back_bottom_y - tolerance:
-            y += delta
+            y += height_delta
         if original_y > anchors.bottom_fold_y + tolerance:
-            y += delta
+            y += height_delta
 
         if (
             original_x < anchors.left_fold_x - tolerance
@@ -425,45 +596,82 @@ def resize_svg(template: Path, output: Path, scale_percent: float, tolerance: fl
             )
             y = anchors.right_back_inner_y - angled_offset
 
-        if (
-            anchors.notch_left_x - tolerance <= original_x <= anchors.notch_right_x + tolerance
-            and anchors.top_outer_y <= original_y <= anchors.notch_bottom_y + tolerance
-        ):
-            y = anchors.top_outer_y - delta + (original_y - anchors.top_outer_y) * notch_scale
+        if is_notch_point:
+            y = (
+                anchors.top_outer_y
+                - short_delta
+                - height_delta
+                + (original_y - anchors.top_outer_y) * notch_scale
+            )
 
         return x, y
 
-    resized_paths = {
-        path: transform_commands(commands, resize_point)
-        for path, commands in parsed_paths.items()
-    }
-    resized_points = [point for commands in resized_paths.values() for point in command_points(commands)]
-    min_x, min_y, max_x, max_y = bbox(resized_points)
-    view_x, view_y, view_width, view_height = viewbox
-    translate_x = view_x + (view_width - (max_x - min_x)) / 2.0 - min_x
-    translate_y = view_y + (view_height - (max_y - min_y)) / 2.0 - min_y
+    def wrapper_offset(original_y: float) -> float:
+        seam_inset_tolerance = 8.0
+        seams = [
+            (wrapper_anchors.front_flap_end_y, height_delta),
+            (wrapper_anchors.main_top_end_y, height_delta + short_delta),
+            (wrapper_anchors.back_flap_end_y, 2.0 * height_delta + short_delta),
+            (wrapper_anchors.main_bottom_end_y, 2.0 * height_delta + 2.0 * short_delta),
+            (wrapper_anchors.bottom_y, 3.0 * height_delta + 2.0 * short_delta),
+        ]
+        for seam_y, offset in seams:
+            if abs(original_y - seam_y) <= seam_inset_tolerance:
+                return offset
 
-    def translate_point(x: float, y: float) -> tuple[float, float]:
-        return x + translate_x, y + translate_y
+        if original_y < wrapper_anchors.front_flap_end_y:
+            return 0.0
+        if original_y < wrapper_anchors.main_top_end_y:
+            return height_delta
+        if original_y < wrapper_anchors.back_flap_end_y:
+            return height_delta + short_delta
+        if original_y < wrapper_anchors.main_bottom_end_y:
+            return 2.0 * height_delta + short_delta
+        if original_y < wrapper_anchors.bottom_y:
+            return 2.0 * height_delta + 2.0 * short_delta
+        return 3.0 * height_delta + 2.0 * short_delta
 
-    for path, commands in resized_paths.items():
-        translated = transform_commands(commands, translate_point)
-        path.set("d", serialize_path(translated))
+    def resize_wrapper_point(original_x: float, original_y: float) -> tuple[float, float]:
+        return original_x, original_y + wrapper_offset(original_y)
 
+    root = copy.deepcopy(template_root)
+    transform_and_center_paths(
+        root,
+        viewbox,
+        lambda path: path_label(path) != "wrapper",
+        resize_point,
+    )
     remove_wrapper_paths(root)
     remove_existing_a4_rect(root)
     set_stroke_widths(root)
     add_a4_rect(root, viewbox)
     root.set(DOCNAME_ATTR, output.name)
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    tree.write(output, encoding="UTF-8", xml_declaration=True)
+    wrapper_root = copy.deepcopy(template_root)
+    transform_and_center_paths(
+        wrapper_root,
+        viewbox,
+        lambda path: path_label(path) == "wrapper",
+        resize_wrapper_point,
+    )
+    remove_non_wrapper_paths(wrapper_root)
+    remove_existing_a4_rect(wrapper_root)
+    set_stroke_widths(wrapper_root)
+    add_a4_rect(wrapper_root, viewbox)
+    wrapper_root.set(DOCNAME_ATTR, wrapper_output.name)
 
-    target_height = anchors.flap_height + delta
+    output.parent.mkdir(parents=True, exist_ok=True)
+    ET.ElementTree(root).write(output, encoding="UTF-8", xml_declaration=True)
+    wrapper_output.parent.mkdir(parents=True, exist_ok=True)
+    ET.ElementTree(wrapper_root).write(wrapper_output, encoding="UTF-8", xml_declaration=True)
+
+    target_height = anchors.flap_height + height_delta
     print(
         f"Wrote {output} "
-        f"(scale={scale_percent:g}%, flap={target_height:.2f}pt, delta={delta:.2f}pt)"
+        f"(photos={photo_count:g}, size={photo_size.short_cm:g}x{photo_size.long_cm:g}cm, "
+        f"flap={target_height:.2f}pt, height_delta={height_delta:.2f}pt)"
     )
+    print(f"Wrote {wrapper_output}")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -472,11 +680,13 @@ def main(argv: list[str] | None = None) -> None:
     ET.register_namespace("sodipodi", SODIPODI_NS)
 
     args = parse_args(argv)
-    scale_percent = as_float(args.scale)
-    output = args.output or default_output(args.scale)
+    photo_count = parse_photo_count(args.photo_count)
+    photo_size = parse_photo_size(args.size)
+    output = args.output or default_output(args.photo_count, photo_size)
+    wrapper_output = args.wrapper_output or default_wrapper_output(output)
 
     try:
-        resize_svg(args.template, output, scale_percent, args.tolerance)
+        resize_svg(args.template, output, wrapper_output, photo_count, photo_size, args.tolerance)
     except FileNotFoundError as exc:
         raise SystemExit(f"File not found: {exc.filename}") from exc
     except ET.ParseError as exc:

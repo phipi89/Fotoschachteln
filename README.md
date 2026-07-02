@@ -1,15 +1,13 @@
-Resize the annotated cardboard box template by side/flap height percentage.
+# Fotoschachteln
+
+Cardboard boxes for storing my photos.
+Pre-generated files are in `svg/` and `dxf/`.
+
+In addition to the main cut outline, each file contains score lines and an
+A4-sized outline. Each box also has a matching wrapper in a corresponding file.
+
+To generate other boxes:
 
 ```bash
-uv run box-resizer 90
-```
-
-This reads `templates/template.svg` and writes `90.svg`. The scale is relative to
-the current top front flap height, inferred from the `front outer L/R` score-line
-labels in the SVG.
-
-Use a custom output path with:
-
-```bash
-uv run box-resizer 90 --output output/box-90.svg
+./resize_box.py 90 --size 10x15 --output out.svg
 ```
